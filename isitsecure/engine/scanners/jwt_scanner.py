@@ -7,6 +7,12 @@ Tests JWT implementations for common vulnerabilities:
 4. JWKS endpoint exposure -- check if /.well-known/jwks.json is accessible
 5. Token in URL detection -- check for JWT tokens in query strings
 6. Missing claims -- check for exp, iat, iss
+
+The forgery tests put the forged token in the request header that carries the session's JWT.
+That is ``Authorization: Bearer`` for most apps, but any header of ``AuthSession.headers``
+whose value is a JWT is tested too, with the session's other headers sent unchanged. When the
+test endpoint answers the same whatever the token is, the tests are reported as not assessed
+instead of passing silently.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ import hmac
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -30,6 +37,7 @@ from isitsecure.engine.constants import (
 from isitsecure.engine.shared.jwt_utils import (
     decode_jwt_header as _shared_decode_jwt_header,
     decode_jwt_payload as _shared_decode_jwt_payload,
+    looks_like_jwt,
 )
 from isitsecure.engine.shared.progress import emit
 from isitsecure.engine.shared.rate_limited_client import (
@@ -46,6 +54,51 @@ from isitsecure.engine.enums import FindingCategory, SeverityLevel
 from isitsecure.engine.ingestion.snapshot import CodebaseSnapshot
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class TokenCarrier:
+    """Where a session JWT travels: ``header: <prefix><token>``."""
+
+    header: str
+    prefix: str
+    token: str
+
+    @property
+    def is_authorization(self) -> bool:
+        return self.header.lower() == SharedPatterns.HEADER_AUTHORIZATION.lower()
+
+
+_DEFAULT_CARRIER = TokenCarrier(
+    SharedPatterns.HEADER_AUTHORIZATION, SharedPatterns.BEARER_PREFIX, "",
+)
+
+
+def token_carriers(session: AuthSession | None) -> list[TokenCarrier]:
+    """Every header of ``session`` that carries a JWT, the session's own token first.
+
+    Found by value: a header whose value (with or without a ``Bearer `` scheme) has the shape
+    of a JWT. Cookies are not parsed. A session whose ``access_token`` is in none of its
+    headers gets the usual ``Authorization: Bearer`` carrier, which is how such a session has
+    always been sent.
+    """
+    if session is None:
+        return []
+    bearer = SharedPatterns.BEARER_PREFIX
+    found: list[TokenCarrier] = []
+    for name, value in (session.headers or {}).items():
+        if not isinstance(value, str) or name.lower() == SharedPatterns.HEADER_COOKIE.lower():
+            continue
+        has_scheme = value[: len(bearer)].lower() == bearer.lower()
+        prefix = value[: len(bearer)] if has_scheme else ""
+        token = value[len(prefix):].strip()
+        if looks_like_jwt(token):
+            found.append(TokenCarrier(name, prefix, token))
+    own = session.access_token or ""
+    if own and _shared_decode_jwt_payload(own) is not None and all(c.token != own for c in found):
+        found.append(TokenCarrier(_DEFAULT_CARRIER.header, _DEFAULT_CARRIER.prefix, own))
+    found.sort(key=lambda c: c.token != own)                  # stable: the session token first
+    return found[: JWTAttackConfig.MAX_TOKEN_CARRIERS]
 
 
 class JWTScanner:
@@ -74,9 +127,12 @@ class JWTScanner:
     ) -> None:
         self._auth_session = auth_session
         self._test_endpoint = test_endpoint
-        # (url, token) -> {"control": resp, "baseline": resp}; reused by all
-        # four forgery tests so each scan fetches the controls once.
-        self._control_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        # (url, token, header) -> {"control": resp, "baseline": resp}; reused by
+        # all four forgery tests so each scan fetches the controls once.
+        self._control_cache: dict[tuple[str, str, str], dict[str, Any]] = {}
+        # The header under test and the session's other headers, sent unchanged.
+        self._carrier = _DEFAULT_CARRIER
+        self._base_headers: dict[str, str] = {}
         # Stops sending to a wedged target; reset per scan.
         self._health = TargetHealth()
 
@@ -121,51 +177,21 @@ class JWTScanner:
         token_url_findings = self._check_token_in_url(endpoints)
         findings.extend(token_url_findings)
 
-        if not self._auth_session or not self._auth_session.access_token:
+        carriers = token_carriers(self._auth_session)
+        if not carriers:
             logger.info("JWTScanner: no auth session with JWT, skipping")
             return findings
 
-        token = self._auth_session.access_token
-        payload = self._decode_jwt_payload(token)
-        if payload is None:
+        # Phase 1: Check for missing claims (the session's own token)
+        primary_payload = self._decode_jwt_payload(carriers[0].token)
+        if primary_payload is None:
             logger.info("JWTScanner: could not decode JWT payload, skipping")
             return findings
+        findings.extend(self._check_missing_claims(primary_payload))
 
-        # Phase 1: Check for missing claims
-        claim_findings = self._check_missing_claims(payload)
-        findings.extend(claim_findings)
-
-        # Phase 2: Test algorithm none attack
         test_url = self._test_endpoint or self._pick_test_endpoint(endpoints)
         if test_url:
-            emit(f"JWT: alg=none forgery against {test_url}")
-            alg_none_finding = await self._test_alg_none(token, payload, test_url)
-            if alg_none_finding:
-                findings.append(alg_none_finding)
-
-            # Phase 3: Test weak secrets
-            emit(f"JWT: trying weak secrets on {test_url}")
-            weak_secret_finding = await self._test_weak_secrets(
-                token, payload, test_url
-            )
-            if weak_secret_finding:
-                findings.append(weak_secret_finding)
-
-            # Phase 3.5: Claim manipulation (privilege escalation)
-            emit(f"JWT: claim manipulation on {test_url}")
-            claim_findings = await self._test_claim_manipulation(
-                token, payload, test_url
-            )
-            findings.extend(claim_findings)
-
-            # Phase 4: RS256/ES256 key confusion via JWKS
-            base_url = self._extract_base_url(test_url)
-            if base_url:
-                emit(f"JWT: key-confusion via JWKS on {test_url}")
-                key_confusion_findings = await self._test_key_confusion(
-                    payload, test_url, base_url, token
-                )
-                findings.extend(key_confusion_findings)
+            findings.extend(await self._run_forgery_tests(carriers, test_url))
 
         if self._health.suppressed:
             logger.warning(
@@ -178,6 +204,140 @@ class JWTScanner:
             )
         logger.info("JWTScanner: %d findings", len(findings))
         return findings
+
+    # ------------------------------------------------------------------
+    # Forgery tests, once per header that carries a JWT
+    # ------------------------------------------------------------------
+
+    def _use_carrier(self, carrier: TokenCarrier) -> None:
+        """Forge in ``carrier.header``; every other session header is sent as it is."""
+        session_headers = (self._auth_session.headers if self._auth_session else None) or {}
+        self._carrier = carrier
+        self._base_headers = {
+            name: value for name, value in session_headers.items()
+            if name.lower() != carrier.header.lower() and isinstance(value, str)
+        }
+
+    def _token_headers(self, token: str | None) -> dict[str, str]:
+        """Request headers with ``token`` in the carrier header (``None`` = header absent)."""
+        headers = dict(self._base_headers)
+        if token is not None:
+            headers[self._carrier.header] = f"{self._carrier.prefix}{token}"
+        return headers
+
+    async def _run_forgery_tests(
+        self, carriers: list[TokenCarrier], test_url: str,
+    ) -> list[DeepFinding]:
+        """Run the four forgery tests for each carrier; say so when none could be assessed."""
+        findings: list[DeepFinding] = []
+        seen: set[tuple[str, str | None]] = set()
+        unassessed: list[tuple[TokenCarrier, str]] = []
+        tested = 0
+        for carrier in carriers:
+            payload = self._decode_jwt_payload(carrier.token)
+            if payload is None:
+                continue
+            tested += 1
+            self._use_carrier(carrier)
+            found = await self._forgery_tests_for(carrier.token, payload, test_url)
+            for finding in found:
+                key = (finding.title, finding.endpoint_url)
+                if key in seen:                         # e.g. the JWKS exposure, once per scan
+                    continue
+                seen.add(key)
+                if not carrier.is_authorization:
+                    note = JWTAttackConfig.NOTE_TOKEN_HEADER.format(header=carrier.header)
+                    finding.technical_detail = f"{finding.technical_detail}\n{note}"
+                    finding.evidence = f"{finding.evidence} [{note}]"
+                findings.append(finding)
+            if not any(f.severity == SeverityLevel.CRITICAL for f in found):
+                reason = self._unassessed_reason(test_url, carrier.token)
+                if reason:
+                    unassessed.append((carrier, reason))
+        self._use_carrier(_DEFAULT_CARRIER)
+        if tested and len(unassessed) == tested:
+            findings.append(self._not_assessed_finding(test_url, unassessed))
+        return findings
+
+    async def _forgery_tests_for(
+        self, token: str, payload: dict[str, Any], test_url: str,
+    ) -> list[DeepFinding]:
+        """alg=none, weak secrets, claim manipulation and key confusion for one carrier."""
+        findings: list[DeepFinding] = []
+        where = "" if self._carrier.is_authorization else f" ({self._carrier.header} header)"
+
+        # Phase 2: Test algorithm none attack
+        emit(f"JWT: alg=none forgery against {test_url}{where}")
+        alg_none_finding = await self._test_alg_none(token, payload, test_url)
+        if alg_none_finding:
+            findings.append(alg_none_finding)
+
+        # Phase 3: Test weak secrets
+        emit(f"JWT: trying weak secrets on {test_url}{where}")
+        weak_secret_finding = await self._test_weak_secrets(token, payload, test_url)
+        if weak_secret_finding:
+            findings.append(weak_secret_finding)
+
+        # Phase 3.5: Claim manipulation (privilege escalation)
+        emit(f"JWT: claim manipulation on {test_url}{where}")
+        findings.extend(await self._test_claim_manipulation(token, payload, test_url))
+
+        # Phase 4: RS256/ES256 key confusion via JWKS
+        base_url = self._extract_base_url(test_url)
+        if base_url:
+            emit(f"JWT: key-confusion via JWKS on {test_url}{where}")
+            findings.extend(
+                await self._test_key_confusion(payload, test_url, base_url, token)
+            )
+        return findings
+
+    def _unassessed_reason(self, test_url: str, token: str) -> str | None:
+        """Why the forgery tests could prove nothing here, or None when the token matters.
+
+        The token matters when the real one is accepted and at least one negative control is
+        rejected or answered differently. Otherwise a forged token cannot be told from a valid
+        one on this endpoint, so "no finding" would not mean "safe".
+        """
+        cached = self._control_cache.get((test_url, token, self._carrier.header), {})
+        if cached.get("suppressed"):
+            return JWTAttackConfig.REASON_TARGET_UNRESPONSIVE
+        baseline = cached.get("baseline")
+        if baseline is None:
+            return JWTAttackConfig.REASON_NO_BASELINE
+        if not self._is_2xx(baseline):
+            return JWTAttackConfig.REASON_TOKEN_REJECTED.format(status=baseline.status_code)
+        controls = [cached[k] for k in ("control", "badsig", "unauth") if k in cached]
+        if not controls:
+            return JWTAttackConfig.REASON_NO_CONTROL
+        baseline_text = getattr(baseline, "text", None)
+        if all(
+            self._is_2xx(c) and getattr(c, "text", None) == baseline_text for c in controls
+        ):
+            return JWTAttackConfig.REASON_TOKEN_IGNORED
+        return None
+
+    def _not_assessed_finding(
+        self, test_url: str, unassessed: list[tuple[TokenCarrier, str]],
+    ) -> DeepFinding:
+        # Not "Header: reason": the export redactor masks anything shaped like a header line.
+        reasons = [
+            JWTAttackConfig.NOT_ASSESSED_LINE.format(header=carrier.header, reason=reason)
+            for carrier, reason in unassessed
+        ]
+        detail = "\n".join(reasons)
+        return DeepFinding(
+            source=FindingSource.DAST_URL,
+            category=FindingCategory.AUTH_WEAKNESS,
+            severity=SeverityLevel.INFO,
+            title=JWTAttackConfig.TITLE_NOT_ASSESSED,
+            description=JWTAttackConfig.DESC_NOT_ASSESSED,
+            technical_detail=f"Test endpoint: {test_url}\n{detail}",
+            evidence=f"GET {test_url} - " + "; ".join(reasons),
+            confidence=JWTAttackConfig.CONFIDENCE_NOT_ASSESSED,
+            scanner_name=self.scanner_name,
+            endpoint_url=test_url,
+            http_method="GET",
+        )
 
     # ------------------------------------------------------------------
     # JWT decoding (base64, no PyJWT)
@@ -275,24 +435,27 @@ class JWTScanner:
         """Return (controls, baseline) responses for the endpoint.
 
         controls = requests that MUST be rejected: a garbage token, the real
-                   token with a bad signature, and no Authorization at all.
+                   token with a bad signature, and no token header at all.
         baseline = same request with the real captured token.
-        A control whose request failed is simply absent from the list.
+        A control whose request failed is simply absent from the list. The
+        token goes in the carrier header; other session headers stay as sent.
         """
-        cached = self._control_cache.setdefault((test_url, original_token), {})
-        # (key, Authorization header or None for the unauthenticated request)
-        plan = (
-            ("control", f"Bearer {self.CONTROL_TOKEN}"),
-            ("badsig", f"Bearer {self._bad_signature_token(original_token)}"),
-            ("unauth", None),
-            ("baseline", f"Bearer {original_token}"),
+        cached = self._control_cache.setdefault(
+            (test_url, original_token, self._carrier.header), {}
         )
-        for key, auth in plan:
+        # (key, token or None for the request without the token header)
+        plan = (
+            ("control", self.CONTROL_TOKEN),
+            ("badsig", self._bad_signature_token(original_token)),
+            ("unauth", None),
+            ("baseline", original_token),
+        )
+        for key, plan_token in plan:
             if key in cached:
                 continue
             try:
                 cached[key] = await client.get(
-                    test_url, headers={"Authorization": auth} if auth else {}
+                    test_url, headers=self._token_headers(plan_token)
                 )
             except TargetUnresponsiveError:
                 # Controls missing because we stopped sending (not a one-off
@@ -394,7 +557,7 @@ class JWTScanner:
                 )
                 response = await client.get(
                     test_url,
-                    headers={"Authorization": f"Bearer {forged_token}"},
+                    headers=self._token_headers(forged_token),
                 )
 
                 if self._forgery_accepted(response, control, baseline):
@@ -474,7 +637,7 @@ class JWTScanner:
                     forged_token = self._sign_hs256(payload, secret)
                     response = await client.get(
                         test_url,
-                        headers={"Authorization": f"Bearer {forged_token}"},
+                        headers=self._token_headers(forged_token),
                     )
                     tried += 1
 
@@ -568,7 +731,7 @@ class JWTScanner:
                     forged = self._sign_hs256(mutated_payload, "")
                     response = await client.get(
                         test_url,
-                        headers={"Authorization": f"Bearer {forged}"},
+                        headers=self._token_headers(forged),
                     )
 
                     if self._forgery_accepted(response, control, baseline):
@@ -611,7 +774,7 @@ class JWTScanner:
                     forged = self._sign_hs256(mutated_payload, "")
                     response = await client.get(
                         test_url,
-                        headers={"Authorization": f"Bearer {forged}"},
+                        headers=self._token_headers(forged),
                     )
 
                     if self._forgery_accepted(response, control, baseline):
@@ -732,7 +895,7 @@ class JWTScanner:
                         forged_token = self._sign_hs256_bytes(payload, key_bytes)
                         response = await client.get(
                             test_url,
-                            headers={"Authorization": f"Bearer {forged_token}"},
+                            headers=self._token_headers(forged_token),
                         )
                         if self._forgery_accepted(response, control, baseline):
                             break

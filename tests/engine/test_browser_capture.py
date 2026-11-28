@@ -44,6 +44,7 @@ def make_jwt(payload: dict | None = None, pad: bool = False) -> str:
 
 
 JWT = make_jwt()
+JWT2 = make_jwt({"sub": "user-1", "tenantId": "acct-9", "exp": 9999999999})
 
 
 class TestLooksLikeJwt:
@@ -56,9 +57,14 @@ class TestLooksLikeJwt:
     def test_unpadded_payload_with_odd_length_accepted(self):
         assert looks_like_jwt(make_jwt({"sub": "a"}))
 
+    def test_unsigned_alg_none_token_with_empty_signature_accepted(self):
+        unsigned = ".".join(make_jwt({"tenantId": "a1"}).split(".")[:2]) + "."
+        assert looks_like_jwt(unsigned)
+
     @pytest.mark.parametrize("value", [
         "", "abc", "a.b", "a.b.c.d", "1.2.3", "example.com.au", "v1.2.3",
-        "not.a.jwt", "eyJ.eyJ.sig",
+        "not.a.jwt", "eyJ.eyJ.sig", "a.b.", "example.com.", "..", ".x.y", "eyJ.eyJ.",
+        f"{_b64({'alg': 'none'})}..",
     ])
     def test_non_jwt_dotted_strings_rejected(self, value):
         assert not looks_like_jwt(value)
@@ -248,6 +254,57 @@ class TestTokenSniffer:
         cb(_Req({"authorization": f"Bearer {make_jwt({'exp': 1})}"}))
         assert sniffed["authorization"] == f"Bearer {JWT}"
 
+    def test_jwt_in_a_header_of_the_apps_own_is_recorded(self):
+        sniffed, cb = self._attach()
+        cb(_Req({"x-session-auth": JWT, "accept": "application/json"}))
+        assert sniffed == {
+            "token_header": "x-session-auth", "token_header_value": JWT,
+            "token_header_requests": "1", "token_header_companions": "{}",
+        }
+
+    def test_app_set_headers_sent_with_the_token_are_kept_as_companions(self):
+        sniffed, cb = self._attach()
+        cb(_Req({
+            "x-session-auth": JWT, "x-api-key": "k-123", "x-tenant": "t9",
+            "accept": "*/*", "user-agent": "UA", "origin": "https://a.test", "cookie": "s=1",
+            "sec-fetch-mode": "cors", "content-type": "application/json", ":path": "/x",
+            "if-none-match": "abc", "authorization": "Basic zzz",
+        }))
+        assert json.loads(sniffed["token_header_companions"]) == {
+            "x-api-key": "k-123", "x-tenant": "t9",
+        }
+
+    def test_custom_header_keeps_its_scheme_and_ignores_non_jwt_and_apikey(self):
+        sniffed, cb = self._attach()
+        key = make_jwt({"iss": "x"})
+        cb(_Req({"x-trace": "abc.def.ghi", "x-key": key, "apikey": key}))
+        assert "token_header" not in sniffed
+        cb(_Req({"x-session-auth": f"Bearer {JWT}"}))
+        assert sniffed["token_header_value"] == f"Bearer {JWT}"
+
+    def test_custom_header_does_not_replace_the_bearer_capture(self):
+        sniffed, cb = self._attach()
+        other = make_jwt({"sub": "other", "exp": 9999999999})
+        cb(_Req({"authorization": f"Bearer {JWT}", "x-session-auth": other, "cookie": JWT}))
+        assert sniffed["authorization"] == f"Bearer {JWT}"
+        assert sniffed["token_header"] == "x-session-auth"
+
+    def test_most_sent_custom_header_wins_over_a_one_off_login_token(self):
+        """A login flow sends a one-off token once; the session token rides every later call."""
+        sniffed, cb = self._attach()
+        session = make_jwt({"tenantId": "a1", "exp": 9999999999})
+        cb(_Req({"x-bootstrap-token": JWT}))                 # has ``sub``, seen first
+        assert sniffed["token_header"] == "x-bootstrap-token"
+        cb(_Req({"x-session-auth": session}))
+        assert sniffed["token_header"] == "x-session-auth"       # 1 against 1: the latest
+        cb(_Req({"x-session-auth": session}))
+        cb(_Req({"x-bootstrap-token": JWT}))                 # 2 against 2: the latest again
+        assert sniffed["token_header"] == "x-bootstrap-token"
+        cb(_Req({"x-session-auth": session}))            # 3 against 2: the most sent
+        assert sniffed["token_header_value"] == session
+        cb(_Req({"x-other": make_jwt({"sub": "z"})}))    # a newcomer does not displace it
+        assert sniffed["token_header"] == "x-session-auth"
+
     def test_header_read_failure_never_raises(self):
         sniffed, cb = self._attach()
 
@@ -389,6 +446,23 @@ _PAGES = {
         "fetch('/api/me', {headers: {Authorization: 'Bearer @JWT@'}});")),
     # cookie-only session
     "cookie.html": _FORM.replace("ON_LOGIN", "document.cookie='sid=abc123; path=/';"),
+    # two JWTs in storage; the app sends the SECOND one, in a header of its own
+    "custom.html": _FORM.replace("ON_LOGIN", (
+        "localStorage.setItem('access_token', '@JWT@');"
+        "localStorage.setItem('sess', JSON.stringify({t: '@JWT2@'}));"
+        "fetch('/api/me', {headers: {'X-Session-Auth': '@JWT2@', 'X-Api-Key': 'k-123'}});")),
+    # a one-off login token is stored and sent first; the session token is only sent once the
+    # app loads again (as a dashboard would)
+    "oneoff.html": _FORM.replace("ON_LOGIN", (
+        "localStorage.setItem('access_token', '@JWT@');"
+        "localStorage.setItem('sess', '@JWT2@');"
+        "fetch('/api/me', {headers: {'X-Bootstrap-Token': '@JWT@'}});")).replace(
+        "<script>", "<script>\nif (localStorage.getItem('sess')) { for (const i of [1, 2, 3]) "
+        "fetch('/api/me', {headers: {'X-Session-Auth': localStorage.getItem('sess')}}); }\n"),
+    # a JWT in a custom header that the app does NOT store (a third-party script's token)
+    "foreign.html": _FORM.replace("ON_LOGIN", (
+        "localStorage.setItem('access_token', '@JWT@');"
+        "fetch('/api/me', {headers: {'X-Vendor-Auth': '@JWT2@'}});")),
     # legacy path: opaque (non-JWT) token under a well-known key must behave exactly as before
     "legacy.html": _FORM.replace(
         "ON_LOGIN", "localStorage.setItem('access_token', 'opaque-token-value-123');"),
@@ -403,7 +477,7 @@ _PAGES = {
 def site(tmp_path_factory):
     root: Path = tmp_path_factory.mktemp("site")
     for name, html in _PAGES.items():
-        (root / name).write_text(html.replace("@JWT@", JWT))
+        (root / name).write_text(html.replace("@JWT@", JWT).replace("@JWT2@", JWT2))
     (root / "api").mkdir()
     (root / "api" / "me").write_text("{}")
     handler = partial(SimpleHTTPRequestHandler, directory=str(root))
@@ -458,6 +532,23 @@ class TestBrowserAuthLive:
     async def test_wire_sniffed_token(self, site):
         session = await _login(f"{site}/wire.html")
         assert session.access_token == JWT
+
+    async def test_token_sent_in_the_apps_own_header_beats_another_stored_jwt(self, site):
+        session = await _login(f"{site}/custom.html")
+        assert session.access_token == JWT2
+        # the API key the app sends next to the token comes along; browser headers do not
+        assert session.headers == {"x-session-auth": JWT2, "x-api-key": "k-123"}
+
+    async def test_one_off_login_token_loses_to_the_session_token_after_a_reload(self, site):
+        """Several stored JWTs and one request so far: the provider reloads and the wire decides."""
+        session = await _login(f"{site}/oneoff.html")
+        assert session.access_token == JWT2
+        assert session.headers == {"x-session-auth": JWT2}
+
+    async def test_custom_header_jwt_not_in_storage_is_not_the_session(self, site):
+        session = await _login(f"{site}/foreign.html")
+        assert session.access_token == JWT
+        assert session.headers == {"Authorization": f"Bearer {JWT}"}
 
     async def test_cookie_only_session_accepted_with_warning(self, site, caplog):
         with caplog.at_level(logging.WARNING):

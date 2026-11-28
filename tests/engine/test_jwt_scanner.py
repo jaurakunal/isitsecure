@@ -627,3 +627,247 @@ class TestKeyConfusion:
         server.client = client
         findings = await _run(server)
         assert JWTAttackConfig.TITLE_JWKS_EXPOSED not in [f.title for f in findings]
+
+
+# --- #295: the token may travel in a header other than Authorization ---
+
+from isitsecure.engine.scanners.jwt_scanner import TokenCarrier, token_carriers  # noqa: E402
+
+CUSTOM = "x-session-auth"
+URL = "https://example.com/api/me"
+
+
+class _HeaderServer:
+    """Fake API that sees the whole header dict; ``handler(headers) -> (status, text)``."""
+
+    def __init__(self, handler, jwks=None) -> None:
+        self._handler, self._jwks = handler, jwks
+        self.seen: list[dict] = []
+
+    def client(self) -> AsyncMock:
+        async def get(url, headers=None, **kw):
+            resp = MagicMock(spec=httpx.Response)
+            if url.endswith("jwks.json"):
+                resp.status_code = 200 if self._jwks else 404
+                resp.text = json.dumps(self._jwks or {})
+                resp.json = (lambda: self._jwks) if self._jwks else MagicMock(
+                    side_effect=ValueError("no"))
+                return resp
+            self.seen.append(dict(headers or {}))
+            resp.status_code, resp.text = self._handler(dict(headers or {}))
+            return resp
+
+        c = AsyncMock()
+        c.get = AsyncMock(side_effect=get)
+        c.__aenter__ = AsyncMock(return_value=c)
+        c.__aexit__ = AsyncMock(return_value=None)
+        return c
+
+
+def _session(headers: dict, token: str | None = None) -> AuthSession:
+    return AuthSession(
+        user_id="user-123", access_token=token if token is not None else _make_jwt(),
+        headers=headers, provider=AuthProvider.BROWSER,
+    )
+
+
+async def _scan_with(server: _HeaderServer, session: AuthSession):
+    scanner = JWTScanner(auth_session=session, test_endpoint=URL)
+    with patch("isitsecure.engine.scanners.jwt_scanner.RateLimitedClient") as M:
+        M.return_value = server.client()
+        return await scanner.scan(endpoints=[_make_endpoint(URL)])
+
+
+def _alg(token: str) -> str | None:
+    try:
+        head = token.split(".")[0]
+        return json.loads(base64.urlsafe_b64decode(head + "=" * (-len(head) % 4))).get("alg")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _reads(header: str, real: str, *, accept_none: bool):
+    """A backend that authenticates ONLY from ``header`` and ignores every other header."""
+    def handler(headers: dict):
+        token = headers.get(header, "").removeprefix("Bearer ")
+        if token == real or (accept_none and _alg(token) == "none"):
+            return 200, '{"user": "me"}'
+        return 401, '{"error": "unauthorized"}'
+    return handler
+
+
+def _critical(findings):
+    return [f for f in findings if f.severity == SeverityLevel.CRITICAL]
+
+
+def _not_assessed(findings):
+    return [f for f in findings if f.title == JWTAttackConfig.TITLE_NOT_ASSESSED]
+
+
+class TestTokenCarriers:
+    def test_authorization_bearer_session_is_one_default_carrier(self) -> None:
+        token = _make_jwt()
+        (carrier,) = token_carriers(_session({}, token))
+        assert carrier == TokenCarrier("Authorization", "Bearer ", token)
+        (same,) = token_carriers(_session({"Authorization": f"Bearer {token}"}, token))
+        assert same == carrier
+
+    def test_found_by_value_with_or_without_a_scheme_and_never_in_cookies(self) -> None:
+        token, other = _make_jwt(), _make_jwt(payload={"sub": "other"})
+        session = _session(
+            {"X-Other": f"bearer {other}", CUSTOM: token, "Cookie": f"sid={token}",
+             "apikey": "pk_123", "X-Trace": "a.b.c"},
+            token,
+        )
+        carriers = token_carriers(session)
+        assert [(c.header, c.prefix) for c in carriers] == [(CUSTOM, ""), ("X-Other", "bearer ")]
+        assert carriers[0].token == token                      # the session's own token first
+
+    def test_unsigned_session_token_is_a_carrier(self) -> None:
+        unsigned = ".".join(_make_jwt(header={"alg": "none"}).split(".")[:2]) + "."
+        (carrier,) = token_carriers(_session({CUSTOM: unsigned}, unsigned))
+        assert (carrier.header, carrier.token) == (CUSTOM, unsigned)
+
+    def test_bounded_and_empty_without_a_jwt(self) -> None:
+        many = {f"x-h{i}": _make_jwt(payload={"sub": str(i)}) for i in range(6)}
+        assert len(token_carriers(_session(many))) == JWTAttackConfig.MAX_TOKEN_CARRIERS
+        assert token_carriers(None) == []
+        assert token_carriers(_session({"Cookie": "sid=1"}, "")) == []
+        assert token_carriers(_session({}, "opaque-token")) == []
+
+
+class TestTokenInANonAuthorizationHeader:
+    @pytest.mark.asyncio
+    async def test_alg_none_is_found_in_the_header_the_backend_reads(self) -> None:
+        token = _make_jwt()
+        server = _HeaderServer(_reads(CUSTOM, token, accept_none=True))
+        findings = await _scan_with(server, _session({CUSTOM: token}, token))
+        (finding,) = [f for f in findings if f.title == JWTAttackConfig.TITLE_ALG_NONE]
+        assert finding.severity == SeverityLevel.CRITICAL
+        assert CUSTOM in finding.technical_detail and CUSTOM in finding.evidence
+        assert not _not_assessed(findings)
+        assert all("Authorization" not in h for h in server.seen)   # never the wrong header
+        assert any(CUSTOM not in h for h in server.seen)            # the no-token control
+
+    @pytest.mark.asyncio
+    async def test_sound_backend_reading_a_custom_header_is_clean(self) -> None:
+        token = _make_jwt()
+        server = _HeaderServer(_reads(CUSTOM, token, accept_none=False))
+        findings = await _scan_with(server, _session({CUSTOM: token}, token))
+        assert not _critical(findings) and not _not_assessed(findings)
+
+    @pytest.mark.asyncio
+    async def test_second_carrier_is_tested_when_the_first_is_ignored(self) -> None:
+        """Two JWTs in the session: the backend ignores Authorization and reads the other."""
+        login, real = _make_jwt(payload={"sub": "u", "exp": 9}), _make_jwt()
+        server = _HeaderServer(_reads(CUSTOM, real, accept_none=True))
+        session = _session({"Authorization": f"Bearer {login}", CUSTOM: real}, login)
+        findings = await _scan_with(server, session)
+        (finding,) = [f for f in findings if f.title == JWTAttackConfig.TITLE_ALG_NONE]
+        assert CUSTOM in finding.technical_detail
+        assert not _not_assessed(findings)
+
+    @pytest.mark.asyncio
+    async def test_other_session_headers_are_sent_on_every_request(self) -> None:
+        token = _make_jwt()
+
+        def handler(headers: dict):                     # needs the apikey AND the token
+            if headers.get("apikey") != "pk_123":
+                return 403, "no apikey"
+            return _reads("Authorization", token, accept_none=True)(headers)
+
+        session = _session(
+            {"Authorization": f"Bearer {token}", "apikey": "pk_123", "Cookie": "sid=1"}, token,
+        )
+        server = _HeaderServer(handler)
+        findings = await _scan_with(server, session)
+        assert [f.title for f in _critical(findings)] == [JWTAttackConfig.TITLE_ALG_NONE]
+        assert all(h.get("apikey") == "pk_123" and h.get("Cookie") == "sid=1" for h in server.seen)
+        assert "Authorization" not in _critical(findings)[0].technical_detail.split("\n")[-1]
+
+    @pytest.mark.asyncio
+    async def test_plain_bearer_session_sends_only_authorization_as_before(self) -> None:
+        token = _make_jwt()
+        server = _HeaderServer(_reads("Authorization", token, accept_none=False))
+        await _scan_with(server, _session({}, token))
+        assert all(set(h) <= {"Authorization"} for h in server.seen)
+        assert {} in server.seen                         # the unauthenticated control
+
+    @pytest.mark.asyncio
+    async def test_jwks_exposure_is_reported_once_for_several_carriers(self) -> None:
+        jwk, _ = _rsa_jwk_and_pem()
+        a, b = _make_jwt(), _make_jwt(payload={"sub": "b"})
+        server = _HeaderServer(_reads(CUSTOM, b, accept_none=False), jwks={"keys": [jwk]})
+        findings = await _scan_with(
+            server, _session({"Authorization": f"Bearer {a}", CUSTOM: b}, a))
+        assert [f.title for f in findings].count(JWTAttackConfig.TITLE_JWKS_EXPOSED) == 1
+
+
+class TestForgeryTestsNotAssessed:
+    @pytest.mark.asyncio
+    async def test_backend_ignoring_the_tested_header_is_reported_not_silent(self) -> None:
+        """#295: the token is sent in Authorization but the backend reads another header."""
+        token = _make_jwt()
+        server = _HeaderServer(_reads(CUSTOM, token, accept_none=True))   # never sees CUSTOM
+        findings = await _scan_with(server, _session({}, token))
+        assert not _critical(findings)
+        (info,) = _not_assessed(findings)
+        assert info.severity == SeverityLevel.INFO and info.endpoint_url == URL
+        assert JWTAttackConfig.REASON_TOKEN_REJECTED.format(status=401) in info.technical_detail
+
+    @pytest.mark.asyncio
+    async def test_public_endpoint_is_reported_as_not_assessed(self) -> None:
+        server = _HeaderServer(lambda headers: (200, "<html>app</html>"))
+        findings = await _scan_with(server, _session({}, _make_jwt()))
+        assert not _critical(findings)
+        (info,) = _not_assessed(findings)
+        assert JWTAttackConfig.REASON_TOKEN_IGNORED in info.technical_detail
+        assert "Authorization" in info.evidence
+
+    @pytest.mark.asyncio
+    async def test_reasons_and_header_note_survive_export_redaction(self) -> None:
+        """A "Header: text" line is masked by the report redactor; the wording must not be."""
+        from isitsecure.engine.shared.redaction import redact_text
+
+        token = _make_jwt()
+        (info,) = _not_assessed(await _scan_with(
+            _HeaderServer(lambda h: (200, "same")),
+            _session({"Authorization": f"Bearer {token}", CUSTOM: token}, token),
+        ))
+        assert redact_text(info.technical_detail) == info.technical_detail
+        assert redact_text(info.evidence) == info.evidence
+        assert JWTAttackConfig.REASON_TOKEN_IGNORED in info.evidence
+        server = _HeaderServer(_reads(CUSTOM, token, accept_none=True))
+        (found,) = _critical(await _scan_with(server, _session({CUSTOM: token}, token)))
+        assert CUSTOM in redact_text(found.technical_detail)
+        assert CUSTOM in redact_text(found.evidence)
+
+    @pytest.mark.asyncio
+    async def test_every_carrier_must_fail_before_it_is_reported(self) -> None:
+        a, b = _make_jwt(), _make_jwt(payload={"sub": "b"})
+        session = _session({"Authorization": f"Bearer {a}", CUSTOM: b}, a)
+        ignored = await _scan_with(_HeaderServer(lambda h: (200, "same")), session)
+        (info,) = _not_assessed(ignored)
+        assert "Authorization" in info.technical_detail and CUSTOM in info.technical_detail
+        sound = await _scan_with(_HeaderServer(_reads(CUSTOM, b, accept_none=False)), session)
+        assert not _not_assessed(sound)                  # one carrier mattered: assessed
+
+    @pytest.mark.asyncio
+    async def test_failed_control_requests_are_reported_not_assessed(self) -> None:
+        def boom(headers: dict):
+            raise httpx.ConnectError("down")
+
+        findings = await _scan_with(_HeaderServer(boom), _session({}, _make_jwt()))
+        (info,) = _not_assessed(findings)
+        assert JWTAttackConfig.REASON_NO_BASELINE in info.technical_detail
+
+    @pytest.mark.asyncio
+    async def test_optional_auth_endpoint_with_a_personalised_body_is_assessed(self) -> None:
+        token = _make_jwt()
+
+        def handler(headers: dict):
+            mine = headers.get("Authorization") == f"Bearer {token}"
+            return 200, '{"user": "me"}' if mine else '{"user": null}'
+
+        findings = await _scan_with(_HeaderServer(handler), _session({}, token))
+        assert not _critical(findings) and not _not_assessed(findings)
