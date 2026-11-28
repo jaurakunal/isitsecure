@@ -12,6 +12,7 @@ wire, a cookie-only session is accepted, and the full Playwright ``storage_state
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 from isitsecure.engine.constants import (
@@ -21,7 +22,11 @@ from isitsecure.engine.constants import (
 )
 from isitsecure.engine.enums import AuthProvider
 
-from .browser_login_helper import BrowserCaptureConfig, BrowserLoginHelper
+from .browser_login_helper import (
+    BrowserCaptureConfig,
+    BrowserLoginHelper,
+    bearer_or_bare_token,
+)
 from .protocols import AuthCredentials, AuthSession
 
 logger = logging.getLogger(__name__)
@@ -36,10 +41,38 @@ def _wire_bearer(sniffed: dict[str, str]) -> str:
     return "" if tok and tok == sniffed.get("apikey") else tok
 
 
+WIRE_HEADER_SOURCE = "wire-header"
+
+
+def _companion_headers(sniffed: dict[str, str]) -> dict[str, str]:
+    """The other app-set headers sent with the session token (an API key, a tenant id)."""
+    try:
+        companions = json.loads(sniffed.get("token_header_companions", "{}"))
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in companions.items()} if isinstance(companions, dict) else {}
+
+
+def _wire_confirmed(sniffed: dict[str, str], token: str) -> bool:
+    """Whether the app itself has shown ``token`` to be its session token: sent as its Bearer,
+    or in a header of its own on at least ``MIN_WIRE_CONFIRMATIONS`` requests."""
+    if token == _wire_bearer(sniffed):
+        return True
+    sent = bearer_or_bare_token(sniffed.get("token_header_value", "")) == token
+    return sent and int(sniffed.get("token_header_requests", "0")) >= (
+        BrowserCaptureConfig.MIN_WIRE_CONFIRMATIONS
+    )
+
+
 async def _read_token(page: object, sniffed: dict[str, str]) -> tuple[str, str]:
-    """One capture pass, most-trusted source first: original key-based storage read, then the
-    wire (the token the app really sends, preferred over any guessed storage value), then the
-    JWT-shape storage scan. Returns ``(token, source)`` or ``("", "")``."""
+    """One capture pass, most-trusted source first: a JWT the app both stores and sends in a
+    header of its own (that IS its session, whatever else sits in storage), then the original
+    key-based storage read, then the wire Bearer (the token the app really sends, preferred
+    over any guessed storage value), then the JWT-shape storage scan. Returns
+    ``(token, source)`` or ``("", "")``."""
+    custom = bearer_or_bare_token(sniffed.get("token_header_value", ""))
+    if custom and await BrowserLoginHelper.storage_holds(page, custom):
+        return custom, WIRE_HEADER_SOURCE
     token = await BrowserLoginHelper.extract_token(page, shape_scan=False)
     if token:
         return token, "storage"
@@ -171,7 +204,16 @@ class BrowserAuthProvider:
                     raise ValueError(BrowserLoginConfig.ERROR_NO_TOKEN_FOUND)
 
                 headers: dict[str, str] = {}
-                if token:
+                if token and cred_source == WIRE_HEADER_SOURCE:
+                    # Send it where the app sends it: the backend reads this header, not
+                    # ``Authorization``.
+                    headers[sniffed["token_header"]] = sniffed["token_header_value"]
+                    headers.update(_companion_headers(sniffed))
+                    logger.info(
+                        "browser login: session acquired (token=yes via a request header "
+                        "of the app's own, cookies=%d)", len(cookie_dict),
+                    )
+                elif token:
                     headers[SharedPatterns.HEADER_AUTHORIZATION] = (
                         f"{SharedPatterns.BEARER_PREFIX}{token}"
                     )
@@ -200,16 +242,28 @@ class BrowserAuthProvider:
 
         The SPA writes its token to storage a beat after login and sends it on its first
         authenticated request; watching both removes the storage-guess race. Returns
-        ``(token, source)`` where source is "storage"/"wire", or ``("", "")`` when none.
+        ``(token, source)`` where source is "storage"/"wire"/"wire-header", or ``("", "")``
+        when none.
         """
+        # The first token to show up is not always the session: a login flow can store a
+        # one-off token, send it once, and only then store the session token. So a token the
+        # wire has not confirmed is watched for a few more polls before it is judged.
+        token, source, settled = "", "", 0
         for _ in range(BrowserCaptureConfig.POST_LOGIN_TOKEN_POLLS):
             token, source = await _read_token(page, sniffed)
             if token:
-                return token, source
+                if _wire_confirmed(sniffed, token):
+                    return token, source
+                settled += 1
+                if settled > BrowserCaptureConfig.TOKEN_SETTLE_POLLS:
+                    break
             await asyncio.sleep(BrowserCaptureConfig.POST_LOGIN_TOKEN_POLL_MS / 1000)
+        if token and await BrowserLoginHelper.stored_jwt_count(page) <= 1:
+            return token, source                        # nothing else it could be
 
-        # Neither path yielded a token; the app may not have fired an authenticated request yet.
-        # Reload to trigger one, then re-check the wire and storage once (bounded, best-effort).
+        # Either no token yet (the app may not have fired an authenticated request), or several
+        # stored JWTs and no clear sign of which one the app uses. Reload to make the app send
+        # its session token, then re-check the wire and storage once (bounded, best-effort).
         try:
             await page.reload(  # type: ignore[union-attr]
                 timeout=BrowserLoginConfig.LOGIN_WAIT_TIMEOUT_MS)
@@ -217,7 +271,8 @@ class BrowserAuthProvider:
                 "networkidle", timeout=BrowserLoginConfig.NETWORK_IDLE_TIMEOUT_MS)
         except Exception:  # noqa: BLE001,S110 — the nudge is best-effort
             pass
-        return await _read_token(page, sniffed)
+        reread = await _read_token(page, sniffed)
+        return reread if reread[0] else (token, source)
 
     @staticmethod
     def _accept_cookie_only(

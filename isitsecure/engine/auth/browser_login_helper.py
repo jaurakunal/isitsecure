@@ -91,6 +91,23 @@ class BrowserCaptureConfig:
     # a beat after the login response is missed by a single read.
     POST_LOGIN_TOKEN_POLLS = 16
     POST_LOGIN_TOKEN_POLL_MS = 500
+    # Requests that must carry a JWT in a header of the app's own before it is taken as the
+    # session token without a second look, when storage holds more than one JWT.
+    MIN_WIRE_CONFIRMATIONS = 2
+    # Extra polls (~2s) a token is watched for when the wire has not confirmed it, so a one-off
+    # login token that is followed by the session token is not returned early.
+    TOKEN_SETTLE_POLLS = 4
+    # Request headers a browser adds by itself. Any other header on a request that carries the
+    # session token was set by the app (an API key, a tenant id) and is replayed with the token.
+    BROWSER_HEADERS = frozenset({
+        "accept", "accept-encoding", "accept-language", "authorization", "cache-control",
+        "connection", "content-length", "content-type", "cookie", "dnt", "host", "origin",
+        "pragma", "priority", "range", "referer", "te", "upgrade-insecure-requests",
+        "user-agent",
+    })
+    BROWSER_HEADER_PREFIXES = (":", "sec-", "if-")
+    # JWT-shaped substrings of a storage value (also inside serialized blobs).
+    STORED_JWT_PATTERN = r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*"
     # Login-page discovery routes tried off the origin when the landing page shows no login form.
     LOGIN_ROUTES = (
         "/#/login", "/login", "/signin", "/#/signin", "/sign-in", "/#/sign-in",
@@ -364,15 +381,74 @@ class BrowserLoginHelper:
         return None
 
     @staticmethod
+    async def storage_holds(page: object, token: str) -> bool:
+        """Whether ``token`` appears in any localStorage/sessionStorage value of the page.
+
+        Ties a JWT seen in a request header to the app's own stored session, so a JWT that a
+        third-party script sends in its own header is not taken for the session. Best-effort.
+        """
+        if not token:
+            return False
+        try:
+            return bool(await page.evaluate(  # type: ignore[union-attr]
+                """(token) => {
+                    for (const store of [localStorage, sessionStorage]) {
+                        for (let i = 0; i < store.length; i++) {
+                            const value = store.getItem(store.key(i));
+                            if (value && value.includes(token)) return true;
+                        }
+                    }
+                    return false;
+                }""",
+                token,
+            ))
+        except Exception:  # noqa: BLE001 — a storage read must never break the login flow
+            return False
+
+    @staticmethod
+    async def stored_jwt_count(page: object) -> int:
+        """How many distinct JWTs the page keeps in localStorage/sessionStorage. Best-effort."""
+        try:
+            found = await page.evaluate(  # type: ignore[union-attr]
+                """(pattern) => {
+                    const out = new Set();
+                    for (const store of [localStorage, sessionStorage]) {
+                        for (let i = 0; i < store.length; i++) {
+                            const value = store.getItem(store.key(i)) || "";
+                            for (const m of value.match(new RegExp(pattern, "g")) || []) out.add(m);
+                        }
+                    }
+                    return [...out];
+                }""",
+                BrowserCaptureConfig.STORED_JWT_PATTERN,
+            )
+        except Exception:  # noqa: BLE001 — a storage read must never break the login flow
+            return 0
+        return len({t for t in found or [] if looks_like_jwt(t)})
+
+    @staticmethod
     def attach_token_sniffer(page: object) -> dict[str, str]:
         """Capture the auth token off the wire: the Bearer JWT (or ``apikey``) the app itself sends.
 
         Storage extraction guesses which key holds the token and races the SPA's async write; the
         token the app transmits IS the token. Returns a holder dict populated as requests fire:
         ``{"authorization": "Bearer <jwt>", "apikey": "<key>"}``. Best-effort; never raises.
+
+        An app that sends its session JWT in a header of its own (not ``Authorization``) adds
+        ``{"token_header": "<name>", "token_header_value": "<value as sent>",
+        "token_header_requests": "<count>"}``: the header and value sent on the MOST requests
+        (latest on a tie), because a login flow can send a one-off token in a header of its own
+        before the session token takes over. ``"token_header_companions"`` is a JSON object of
+        the other app-set headers on that request (for example an API key the backend needs
+        next to the token); headers the browser adds by itself are left out.
         """
         captured: dict[str, str] = {}
         best_rank = [-1]
+        custom_counts: dict[tuple[str, str], int] = {}
+        skipped = {
+            SharedPatterns.HEADER_AUTHORIZATION.lower(), SharedPatterns.HEADER_COOKIE.lower(),
+            SharedPatterns.HEADER_APIKEY.lower(),
+        }
 
         def _on_request(request: object) -> None:
             try:
@@ -382,6 +458,21 @@ class BrowserLoginHelper:
             apikey = str(headers.get(SharedPatterns.HEADER_APIKEY, ""))
             if apikey and "apikey" not in captured:
                 captured["apikey"] = apikey
+            for name, value in headers.items():
+                tok = bearer_or_bare_token(value)
+                if str(name).lower() in skipped or tok == apikey or not looks_like_jwt(tok):
+                    continue
+                if jwt_identity_rank(tok) < 0:                      # an anon/public key
+                    continue
+                key = (str(name), str(value))
+                custom_counts[key] = custom_counts.get(key, 0) + 1
+                if custom_counts[key] >= max(custom_counts.values()):   # most sent; latest on a tie
+                    captured["token_header"], captured["token_header_value"] = key
+                    captured["token_header_requests"] = str(custom_counts[key])
+                    captured["token_header_companions"] = json.dumps({
+                        str(n): str(v) for n, v in headers.items()
+                        if n != name and is_app_header(str(n))
+                    })
             auth = str(headers.get(SharedPatterns.HEADER_AUTHORIZATION.lower(), ""))
             if not auth.startswith(SharedPatterns.BEARER_PREFIX):
                 return
@@ -405,6 +496,21 @@ class BrowserLoginHelper:
 # ------------------------------------------------------------------
 # Module-level helpers (stateless, easy to test)
 # ------------------------------------------------------------------
+
+
+def is_app_header(name: str) -> bool:
+    """Whether a request header was set by the app, not added by the browser itself."""
+    lowered = name.lower()
+    return lowered not in BrowserCaptureConfig.BROWSER_HEADERS and not lowered.startswith(
+        BrowserCaptureConfig.BROWSER_HEADER_PREFIXES
+    )
+
+
+def bearer_or_bare_token(value: object) -> str:
+    """The token in a header value, with or without a ``Bearer `` scheme in front."""
+    text = str(value or "").strip()
+    prefix = SharedPatterns.BEARER_PREFIX
+    return text[len(prefix):].strip() if text[: len(prefix)].lower() == prefix.lower() else text
 
 
 def _clean_token(token: str) -> str:

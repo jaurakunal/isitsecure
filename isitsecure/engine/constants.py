@@ -2914,6 +2914,28 @@ class JWTAttackConfig:
         "claims without verification, enabling {desc}."
     )
 
+    # Headers of one session that are tested as JWT carriers (the session token first).
+    MAX_TOKEN_CARRIERS = 3
+    NOTE_TOKEN_HEADER = "Token sent in the '{header}' request header."
+    CONFIDENCE_NOT_ASSESSED = 0.50
+    TITLE_NOT_ASSESSED = "JWT forgery tests could not be assessed"
+    DESC_NOT_ASSESSED = (
+        "The scanner could not tell a forged token from a valid one on the endpoint it "
+        "tested, so the algorithm-none, weak-secret, claim-manipulation and key-confusion "
+        "tests prove nothing here. This is not a vulnerability and not a clean result. The "
+        "endpoint may be public, or the backend may read its session token from a header or "
+        "cookie the scan did not capture. Re-run against an endpoint that rejects requests "
+        "without a valid token."
+    )
+    NOT_ASSESSED_LINE = "In the '{header}' header, {reason}"
+    REASON_TOKEN_IGNORED = (
+        "the endpoint answers the same with a valid, an invalid or no token"
+    )
+    REASON_TOKEN_REJECTED = "the captured token itself was rejected (HTTP {status})"
+    REASON_NO_BASELINE = "the request with the captured token failed"
+    REASON_NO_CONTROL = "no negative control request succeeded"
+    REASON_TARGET_UNRESPONSIVE = "the target stopped answering before the controls were sent"
+
     TITLE_ALG_NONE = "JWT accepts algorithm 'none' (signature bypass)"
     TITLE_WEAK_SECRET = "JWT signed with weak/common secret"
     TITLE_KEY_CONFUSION = "JWT RS256/ES256 key confusion vulnerability"

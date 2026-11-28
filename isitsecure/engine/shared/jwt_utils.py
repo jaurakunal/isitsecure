@@ -72,7 +72,8 @@ _B64URL_SEGMENT = re.compile(r"[A-Za-z0-9_-]+={0,2}")
 
 def looks_like_jwt(value: Any) -> bool:
     """Whether ``value`` is a JWT by SHAPE: three dot-separated base64url segments whose
-    header and payload both decode to non-empty JSON objects, regardless of storage key.
+    header and payload both decode to non-empty JSON objects, regardless of storage key. The
+    signature segment may be empty (an unsigned ``alg: none`` token).
 
     Key-name heuristics ('jwt'/'accessToken') miss apps that stash the token under an
     arbitrary key; shape detection catches those without matching version strings,
@@ -82,7 +83,13 @@ def looks_like_jwt(value: Any) -> bool:
         return False
     # b64decode silently drops invalid characters, so check the alphabet explicitly (otherwise
     # escaped/serialized junk can "decode" to a JSON-looking header and payload).
-    if not all(_B64URL_SEGMENT.fullmatch(seg) for seg in value.split(".")):
+    head, body, signature = value.split(".")
+    # An unsigned token (``alg: none``) has an empty signature segment and is still a JWT:
+    # an app that uses one as its session must not have it overlooked.
+    if not (
+        _B64URL_SEGMENT.fullmatch(head) and _B64URL_SEGMENT.fullmatch(body)
+        and (signature == "" or _B64URL_SEGMENT.fullmatch(signature))
+    ):
         return False
     header = decode_jwt_header(value)
     payload = decode_jwt_payload(value)
